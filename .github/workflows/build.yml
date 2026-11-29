@@ -1,0 +1,97 @@
+name: build
+
+# Builds and smoke-tests every push and pull request. On the default branch,
+# a versions.sh whose release has no GitHub release yet is published.
+on:
+  push:
+    paths-ignore: ['**.md']
+  pull_request:
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        target: [linux64, win64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y nasm meson ninja-build mingw-w64 zip
+      - run: ./build.sh ${{ matrix.target }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/
+
+  smoke:
+    needs: build
+    strategy:
+      matrix:
+        include:
+          - target: linux64
+            os: ubuntu-24.04
+          - target: win64
+            os: windows-2025
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.target }}
+          path: dist
+      - name: Unpack
+        run: |
+          cd dist
+          for f in *.tar.xz; do [ -e "$f" ] && tar -xf "$f"; done
+          for f in *.zip; do [ -e "$f" ] && unzip -q "$f"; done
+          ls -l */bin
+      - run: smoke/smoke.sh dist/*/bin/ffmpeg*
+
+  release:
+    needs: smoke
+    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check for an existing release
+        id: check
+        run: |
+          . ./versions.sh
+          echo "tag=v$RELEASE" >> "$GITHUB_OUTPUT"
+          if gh release view "v$RELEASE" >/dev/null 2>&1; then
+            echo "v$RELEASE is already released."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.check.outputs.new == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        if: steps.check.outputs.new == 'true'
+        run: |
+          ./build.sh sources
+          cp sources/* dist/
+          cd dist
+          sha256sum * > SHA256SUMS
+          tag=${{ steps.check.outputs.tag }}
+          {
+            echo "FFmpeg ${tag#v} for Kura: static LGPL v3 builds for 64-bit Linux and Windows."
+            echo
+            echo "The source archives they were built from are attached, and \`BUILD.txt\` in each"
+            echo "archive lists them with the configure options. \`SHA256SUMS\` covers every file."
+          } > ../notes.md
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes-file ../notes.md ./*
